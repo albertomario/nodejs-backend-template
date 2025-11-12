@@ -1,10 +1,8 @@
 import { createBullBoard } from '@bull-board/api';
 import { BullMQAdapter } from '@bull-board/api/bullMQAdapter';
 import { FastifyAdapter } from '@bull-board/fastify';
-import fastify, { FastifyInstance, FastifyRequest } from 'fastify';
-import { Server, IncomingMessage, ServerResponse } from 'http';
+import fastify, { FastifyRequest, FastifyReply } from 'fastify';
 import { env } from './env';
-
 import { createQueue, setupQueueProcessor } from './queue';
 
 interface AddJobQueryString {
@@ -16,21 +14,10 @@ const run = async () => {
   const welcomeEmailQueue = createQueue('WelcomeEmailQueue');
   await setupQueueProcessor(welcomeEmailQueue.name);
 
-  const server: FastifyInstance<Server, IncomingMessage, ServerResponse> =
-    fastify();
+  const server = fastify();
 
-  const serverAdapter = new FastifyAdapter();
-  createBullBoard({
-    queues: [new BullMQAdapter(welcomeEmailQueue)],
-    serverAdapter,
-  });
-  serverAdapter.setBasePath('/');
-  server.register(serverAdapter.registerPlugin(), {
-    prefix: '/',
-    basePath: '/',
-  });
-
-  server.get(
+  // API route to add jobs - MUST BE BEFORE Bull Board registration
+  server.get<{ Querystring: AddJobQueryString }>(
     '/add-job',
     {
       schema: {
@@ -39,33 +26,42 @@ const run = async () => {
           properties: {
             title: { type: 'string' },
             id: { type: 'string' },
+            email: { type: 'string' },
           },
         },
       },
     },
-    (req: FastifyRequest<{ Querystring: AddJobQueryString }>, reply) => {
-      if (
-        req.query == null ||
-        req.query.email == null ||
-        req.query.id == null
-      ) {
-        reply
-          .status(400)
-          .send({ error: 'Requests must contain both an id and a email' });
-
-        return;
+    async (req, reply) => {
+      if (!req.query.email || !req.query.id) {
+        return reply.status(400).send({
+          error: 'Requests must contain both an id and an email',
+        });
       }
 
       const { email, id } = req.query;
-      welcomeEmailQueue.add(`WelcomeEmail-${id}`, { email });
+      await welcomeEmailQueue.add(`WelcomeEmail-${id}`, { email });
 
-      reply.send({
-        ok: true,
-      });
+      return { ok: true };
     }
   );
 
+  // Setup Bull Board AFTER routes
+  const serverAdapter = new FastifyAdapter();
+  serverAdapter.setBasePath('/');
+  
+  createBullBoard({
+    queues: [new BullMQAdapter(welcomeEmailQueue)],
+    serverAdapter,
+  });
+
+  // Register Bull Board plugin
+  server.register(serverAdapter.registerPlugin(), {
+    prefix: '/',
+  });
+
   await server.listen({ port: env.PORT, host: '0.0.0.0' });
+  
+  console.log(`Server running on http://0.0.0.0:${env.PORT}`);
   console.log(
     `To populate the queue and demo the UI, run: curl https://${env.RAILWAY_STATIC_URL}/add-job?id=1&email=hello%40world.com`
   );
